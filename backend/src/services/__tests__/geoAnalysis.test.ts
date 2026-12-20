@@ -16,7 +16,7 @@ vi.mock('geoip-lite', () => ({
 }));
 
 // Must import AFTER vi.mock
-const { analyzeGeoRisk } = await import('../geoAnalysis.js');
+const { analyzeGeoRisk, routingGeoFlags } = await import('../geoAnalysis.js');
 
 describe('analyzeGeoRisk', () => {
   beforeEach(() => {
@@ -34,6 +34,18 @@ describe('analyzeGeoRisk', () => {
     expect(result.is_datacenter).toBe(false);
     expect(result.flags).toEqual([]);
     expect(result.score).toBe(0);
+    // Data vintage is reported even when there is no IP to look up
+    expect(result).toHaveProperty('geoip_data_version');
+  });
+
+  it('reports the geoip-lite data version (snapshot vintage) in the result (issue #60)', async () => {
+    mockLookup.mockReturnValue({ country: 'US', region: '', city: '' });
+
+    const result = await analyzeGeoRisk('8.8.8.8', 'US');
+
+    // The pinned geoip-lite version identifies the bundled data snapshot
+    expect(typeof result.geoip_data_version).toBe('string');
+    expect(result.geoip_data_version).toMatch(/^\d+\.\d+\.\d+$/);
   });
 
   it('returns valid geo data for a known public IP', async () => {
@@ -183,5 +195,68 @@ describe('analyzeGeoRisk', () => {
     expect(result.flags).toContain('high_risk_country');
     // Score = max(country_mismatch=70, datacenter_ip=50, high_risk_country=40) = 70
     expect(result.score).toBe(70);
+  });
+
+  it('unwraps IPv4-mapped IPv6 before lookup so mapped forms resolve (issue #60)', async () => {
+    mockLookup.mockReturnValue({ country: 'US', region: 'GA', city: 'Atlanta' });
+
+    // hex-compressed IPv4-mapped form of 162.245.68.1 — geoip-lite mishandles
+    // this form directly, so analyzeGeoRisk must unwrap it first
+    await analyzeGeoRisk('::ffff:a2f5:4401', 'US');
+    expect(mockLookup).toHaveBeenCalledWith('162.245.68.1');
+
+    mockLookup.mockClear();
+    await analyzeGeoRisk('::ffff:162.245.68.1', 'US'); // dotted mapped form
+    expect(mockLookup).toHaveBeenCalledWith('162.245.68.1');
+
+    mockLookup.mockClear();
+    await analyzeGeoRisk('162.245.68.1', 'US'); // plain IPv4 passes through
+    expect(mockLookup).toHaveBeenCalledWith('162.245.68.1');
+  });
+
+  it('detects a datacenter IP given in IPv4-mapped form', async () => {
+    mockLookup.mockReturnValue({ country: 'US', region: '', city: '' });
+
+    const result = await analyzeGeoRisk('::ffff:52.1.2.3', 'US'); // AWS 52.x, mapped
+    expect(result.is_datacenter).toBe(true);
+    expect(result.flags).toContain('datacenter_ip');
+  });
+});
+
+describe('routingGeoFlags', () => {
+  it('drops country_mismatch so it never routes to review on its own (issue #60)', () => {
+    expect(routingGeoFlags(['country_mismatch'])).toEqual([]);
+  });
+
+  it('a co-occurring stronger flag still routes; country_mismatch is still dropped', () => {
+    expect(routingGeoFlags(['country_mismatch', 'datacenter_ip'])).toEqual(['datacenter_ip']);
+    expect(routingGeoFlags(['country_mismatch', 'tor_exit_node'])).toEqual(['tor_exit_node']);
+  });
+
+  it('routes tor_exit_node, datacenter_ip and high_risk_country on their own', () => {
+    expect(routingGeoFlags(['tor_exit_node'])).toEqual(['tor_exit_node']);
+    expect(routingGeoFlags(['datacenter_ip'])).toEqual(['datacenter_ip']);
+    expect(routingGeoFlags(['high_risk_country'])).toEqual(['high_risk_country']);
+  });
+
+  it('returns an empty set when there are no flags', () => {
+    expect(routingGeoFlags([])).toEqual([]);
+  });
+
+  it('does not mutate the input array', () => {
+    const flags: Array<'country_mismatch' | 'datacenter_ip'> = ['country_mismatch', 'datacenter_ip'];
+    routingGeoFlags(flags);
+    expect(flags).toEqual(['country_mismatch', 'datacenter_ip']);
+  });
+
+  it('leaves analyzeGeoRisk output intact — country_mismatch still in flags and score', async () => {
+    mockLookup.mockReturnValue({ country: 'NG', region: '', city: '' });
+    const result = await analyzeGeoRisk('41.58.1.1', 'US');
+
+    // The informational flag and its score are preserved for reviewers
+    expect(result.flags).toContain('country_mismatch');
+    expect(result.score).toBe(70);
+    // But it does not survive the routing filter
+    expect(routingGeoFlags(result.flags)).toEqual([]);
   });
 });

@@ -233,7 +233,7 @@ if (config.storage.provider === 'local') {
 // Health check endpoint (bare /health for Railway health checks + /api/health for API consumers)
 app.get('/health', (req, res) => {
   res.json({
-    status: 'healthy',
+    status: 'ok',
     timestamp: new Date().toISOString(),
     version: APP_VERSION,
     environment: config.nodeEnv
@@ -444,6 +444,29 @@ const startServer = async () => {
 
         logger.info('Demo cleanup scheduler started', {
           retentionHours: config.sandbox.retentionHours,
+          schedule: '0 * * * * (hourly)',
+        });
+      }
+
+      // Abandoned capture cleanup: runs hourly, purges images for captures
+      // whose hosted-page session expired before completing.
+      {
+        const cron = await import('node-cron');
+        const { DataRetentionService } = await import('@/services/dataRetention.js');
+        const abandonedCaptureRetentionService = new DataRetentionService();
+
+        cron.schedule('0 * * * *', async () => {
+          try {
+            const count = await abandonedCaptureRetentionService.runAbandonedCaptureCleanup();
+            if (count > 0) {
+              logger.info(`Abandoned capture cleanup: ${count} verifications purged`);
+            }
+          } catch (err) {
+            logger.error('Abandoned capture cleanup cron failed', { error: err });
+          }
+        });
+
+        logger.info('Abandoned capture cleanup scheduler started', {
           schedule: '0 * * * * (hourly)',
         });
       }

@@ -29,7 +29,12 @@ try {
 }
 
 try {
-  ZXing = await import('@zxing/library');
+  const mod: any = await import('@zxing/library');
+  // @zxing/library@0.23.0 nests its classes under `.default` under an ESM dynamic
+  // import, so `new ZXing.PlanarYUVLuminanceSource(...)` threw "not a constructor"
+  // and PDF417 decoding failed, breaking back-of-ID cross-validation. Resolve the
+  // namespace that actually exposes the classes. (Mirror of the engine fix.)
+  ZXing = mod?.PlanarYUVLuminanceSource ? mod : (mod?.default ?? mod);
   console.log('📄 ZXing barcode library loaded for PDF417 detection');
 } catch (error) {
   logger.warn('ZXing library not available, falling back to OCR-based detection');
@@ -325,7 +330,6 @@ export class BarcodeService {
       const ocrText = ocrData.raw_text || '';
       
       console.log(`📄 OCR text analysis: length=${ocrText.length}, hasIdNumber=${!!ocrData.parsed_data?.id_number}`);
-      console.log(`📄 OCR first 100 chars: "${ocrText.substring(0, 100)}"`);
       
       // If OCR text is completely empty, this might be a processing issue
       if (ocrText.length === 0) {
@@ -897,11 +901,11 @@ export class BarcodeService {
   }
 
   private extractBackOfIdStructuredData(ocrText: string): BackOfIdData {
-    console.log('🔧 Extracting structured data from OCR text...');
+    console.log('🔧 Extracting structured data from OCR text, length:', ocrText.length);
     
     // Clean the text
     const cleanText = ocrText.replace(/\n+/g, ' ').replace(/\s+/g, ' ').trim();
-    console.log('🔧 Cleaned OCR text:', cleanText.substring(0, 200) + '...');
+    console.log('🔧 Cleaned OCR text, length:', cleanText.length);
     
     const result: BackOfIdData = {
       parsed_data: {},
@@ -934,7 +938,7 @@ export class BarcodeService {
               !skipWords.some(word => normalizedCandidate.includes(word)) &&
               normalizedCandidate.length >= 6) {
             result.parsed_data!.id_number = normalizedCandidate;
-            console.log('✅ ID Number found:', result.parsed_data!.id_number);
+            console.log('✅ ID Number found: length=' + normalizedCandidate.length);
             break;
           }
         }

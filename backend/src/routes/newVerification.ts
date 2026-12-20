@@ -2,12 +2,13 @@ import express, { Request, Response } from 'express';
 import multer from 'multer';
 import { body, param } from 'express-validator';
 import crypto from 'crypto';
-import { authenticateAPIKeyOrHandoff, authenticateUser, checkSandboxMode, hashHandoffToken } from '@/middleware/auth.js';
+import { authenticateAPIKeyOrHandoff, authenticateServiceToken, authenticateUser, checkSandboxMode, hashHandoffToken } from '@/middleware/auth.js';
 import { verificationRateLimit } from '@/middleware/rateLimit.js';
 import { idempotencyMiddleware } from '@/middleware/idempotency.js';
 import { catchAsync, ValidationError, FileUploadError } from '@/middleware/errorHandler.js';
 import { validate } from '@/middleware/validate.js';
 import { StorageService } from '@/services/storage.js';
+import { DataRetentionService } from '@/services/dataRetention.js';
 import { VerificationService } from '@/services/verification.js';
 import { OCRService } from '@/services/ocr.js';
 import { BarcodeService } from '@/services/barcode.js';
@@ -43,7 +44,8 @@ import { createAMLProviders } from '@/providers/aml/index.js';
 import { screenAll } from '@/providers/aml/multiScreen.js';
 import { computeRiskScore } from '@/services/riskScoring.js';
 import { analyzeVelocity } from '@/services/velocityAnalysis.js';
-import { analyzeGeoRisk } from '@/services/geoAnalysis.js';
+import { analyzeGeoRisk, routingGeoFlags } from '@/services/geoAnalysis.js';
+import { recordApplicantIp } from '@/services/applicantIp.js';
 import { broadcastStatusChange } from '@/services/realtime.js';
 import { saveSessionState, loadSessionState } from '@/services/sessionPersistence.js';
 
@@ -82,6 +84,7 @@ const INLINE_FLOW_FALLBACKS: Partial<Record<string, FlowConfig>> = {
 };
 
 const storageService = new StorageService();
+const dataRetentionService = new DataRetentionService();
 const verificationService = new VerificationService();
 const ocrService = new OCRService();
 const barcodeService = new BarcodeService();
@@ -166,7 +169,7 @@ async function hydrateSession(verificationId: string, isSandbox: boolean, develo
   let resolvedDeveloperId = developerId;
   const { data: row, error: rowError } = await supabase
     .from('verification_requests')
-    .select('developer_id, verification_mode')
+    .select('developer_id, verification_mode, issuing_country')
     .eq('id', verificationId)
     .single();
   if (rowError) {
@@ -176,6 +179,13 @@ async function hydrateSession(verificationId: string, isSandbox: boolean, develo
   }
   if (!resolvedDeveloperId && row?.developer_id) {
     resolvedDeveloperId = row.developer_id;
+  }
+  // Restore issuing_country from the durable verification_requests row when the
+  // session state doesn't carry it — e.g. after /restart deletes the session
+  // context. Without this, a restarted non-US verification loses its country
+  // and re-fails on the US extractor (community #53).
+  if (!hydration.issuing_country && row?.issuing_country) {
+    hydration.issuing_country = row.issuing_country;
   }
 
   // Look up developer's settings (aml_enabled, voice_auth_enabled)
@@ -1152,6 +1162,7 @@ router.post('/:verification_id/front-document',
     const { verification_id } = req.params;
     const { document_type = 'auto', issuing_country } = req.body;
     const verification = await requireOwnedVerification(req, verification_id);
+    await recordApplicantIp(req, verification_id);
     const isSandbox = (verification as any).is_sandbox || false;
     const source: VerificationSource = (verification as any).source || 'api';
 
@@ -1225,10 +1236,16 @@ router.post('/:verification_id/front-document',
     } as any);
 
     // Resolve issuing_country: per-request override > session state (stored at
-    // /initialize). Without the session fallback, a caller who set the country
-    // only at init loses it here and non-MRZ documents fall through to the US
-    // extractor (community #54).
-    const resolvedCountry = issuing_country?.toUpperCase() || earlyState?.issuing_country || undefined;
+    // /initialize) > the verification_requests row. Without the session fallback,
+    // a caller who set the country only at init loses it here and non-MRZ
+    // documents fall through to the US extractor (community #54). The row is the
+    // last resort because /restart deletes the session context (verification_contexts),
+    // so after a retry earlyState is null — without it, a restarted non-US
+    // verification would re-fail identically (community #53).
+    const resolvedCountry = issuing_country?.toUpperCase()
+      || earlyState?.issuing_country
+      || (verification as any).issuing_country
+      || undefined;
 
     // Look up developer's LLM config for enhanced OCR extraction
     const developerId = (req as any).developer.id;
@@ -1474,6 +1491,7 @@ router.post('/:verification_id/back-document',
     const { verification_id } = req.params;
     const { document_type = 'other' } = req.body;
     const verification = await requireOwnedVerification(req, verification_id);
+    await recordApplicantIp(req, verification_id);
     const isSandbox = (verification as any).is_sandbox || false;
     const source: VerificationSource = (verification as any).source || 'api';
 
@@ -1699,6 +1717,8 @@ router.post('/:verification_id/live-capture',
 
     const { verification_id } = req.params;
     const verification = await requireOwnedVerification(req, verification_id);
+    // Before the velocity/geo analysis below reads client_ip back
+    await recordApplicantIp(req, verification_id);
     const isSandbox = (verification as any).is_sandbox || false;
     const source: VerificationSource = (verification as any).source || 'api';
 
@@ -1824,7 +1844,9 @@ router.post('/:verification_id/live-capture',
         // Consolidate review reasons so later writes don't overwrite earlier ones
         const reviewReasons: string[] = [];
         if (velocityResult.flags.length > 0) reviewReasons.push(`Velocity flags: ${velocityResult.flags.join(', ')}`);
-        if (geoResult.flags.length > 0) reviewReasons.push(`Geo flags: ${geoResult.flags.join(', ')}`);
+        // country_mismatch is informational only — it never routes to review (issue #60)
+        const geoReviewFlags = routingGeoFlags(geoResult.flags);
+        if (geoReviewFlags.length > 0) reviewReasons.push(`Geo flags: ${geoReviewFlags.join(', ')}`);
         if (reviewReasons.length > 0) {
           await supabase.from('verification_requests').update({
             manual_review_reason: reviewReasons.join('; '),
@@ -1868,7 +1890,7 @@ router.post('/:verification_id/live-capture',
     const state = session.getState();
     let dbStatus: string;
     const hasVelocityFlags = (state.velocity_analysis?.flags?.length ?? 0) > 0;
-    const hasGeoFlags = (state.geo_analysis?.flags?.length ?? 0) > 0;
+    const hasGeoFlags = routingGeoFlags(state.geo_analysis?.flags ?? []).length > 0;
     const needsManualReview = state.cross_validation?.verdict === 'REVIEW'
       || !!state.face_match?.skipped_reason
       || complianceForceReview
@@ -1967,7 +1989,7 @@ router.post('/:verification_id/live-capture',
           : hasVelocityFlags
             ? `Velocity flags: ${state.velocity_analysis!.flags.join(', ')}`
             : hasGeoFlags
-              ? `Geo flags: ${state.geo_analysis!.flags.join(', ')}`
+              ? `Geo flags: ${routingGeoFlags(state.geo_analysis!.flags).join(', ')}`
               : null,
       ...(liveDedupBlocked && { final_result: 'failed' }),
       ...(liveDedupFlags.length > 0 && { duplicate_flags: liveDedupFlags }),
@@ -2213,7 +2235,7 @@ router.post('/:verification_id/voice-capture',
         .update({
           status: finalResult,
           manual_review_reason: manualReviewReason,
-          completed_at: new Date().toISOString(),
+          processing_completed_at: new Date().toISOString(),
         })
         .eq('id', verification_id);
     }
@@ -2323,6 +2345,18 @@ router.post('/:verification_id/restart',
       });
     }
 
+    // The failed attempt's documents and selfie rows are deleted below, and
+    // they hold the only reference to its image files, so the files go
+    // first. If any cannot be deleted, nothing is reset: the rows keep
+    // pointing at the file and the applicant can simply try again.
+    const filesDeleted = await dataRetentionService.deleteVerificationFiles(verification_id);
+    if (!filesDeleted) {
+      return res.status(503).json({
+        success: false,
+        message: 'Could not restart the verification. Please try again.',
+      });
+    }
+
     // Reset verification_requests row with optimistic lock on retry_count
     const { data: updated } = await supabase.from('verification_requests').update({
       status: 'pending',
@@ -2338,7 +2372,6 @@ router.post('/:verification_id/restart',
       voice_match_score: null,
       voice_challenge: null,
       voice_challenge_created_at: null,
-      completed_at: null,
     }).eq('id', verification_id)
       .eq('retry_count', currentRetryCount)
       .select('id');
@@ -2387,6 +2420,99 @@ router.post('/:verification_id/restart',
     broadcastStatusChange(
       verification_id, 'AWAITING_FRONT', 1, null, null
     ).catch(() => {});
+  })
+);
+
+// ─── Internal: re-mint a session against an existing verification ────────
+// Mints a fresh session token for an existing, non-terminal verification.
+// Service-token auth only, called by our capture-link resolver, never an
+// integrator or browser. Optional progress wipe via
+// config.sessionRemintResetProgress (see types/index.ts), default off.
+router.post('/:verification_id/internal/session',
+  authenticateServiceToken,
+  [
+    param('verification_id').isUUID().withMessage('Invalid verification ID'),
+  ],
+  validate,
+  catchAsync(async (req: Request, res: Response) => {
+    const { verification_id } = req.params;
+    const resetProgress = config.sessionRemintResetProgress;
+
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const sessionTokenHash = hashHandoffToken(sessionToken);
+    const sessionTokenExpiresAt = new Date(Date.now() + 60 * 60 * 1000); // 1 hour
+
+    // session_api_key_id is left untouched; only the token/expiry rotate.
+    // `.not('status', 'in', ...)` makes the terminal-status check atomic
+    // with the write.
+    const updatePayload: Record<string, unknown> = {
+      session_token_hash: sessionTokenHash,
+      session_token_expires_at: sessionTokenExpiresAt.toISOString(),
+    };
+    if (resetProgress) {
+      Object.assign(updatePayload, {
+        status: 'pending',
+        face_match_score: null,
+        liveness_score: null,
+        cross_validation_score: null,
+        failure_reason: null,
+        processing_completed_at: null,
+        document_id: null,
+        selfie_id: null,
+        duplicate_flags: null,
+        voice_match_score: null,
+        voice_challenge: null,
+        voice_challenge_created_at: null,
+      });
+    }
+
+    const { data: updated, error } = await supabase
+      .from('verification_requests')
+      .update(updatePayload)
+      .eq('id', verification_id)
+      .not('status', 'in', '("verified","failed","manual_review")')
+      .select('id')
+      .single();
+
+    if (error || !updated) {
+      return res.status(404).json({
+        success: false,
+        message: 'Verification not found, or already finished — capture link is no longer valid',
+      });
+    }
+
+    if (resetProgress) {
+      // No resume: wipe in-progress capture so the next open starts clean.
+      // Scoped to this reset only, not a general abandoned-session sweep.
+      await Promise.all([
+        supabase.from('documents').delete().eq('verification_request_id', verification_id),
+        supabase.from('selfies').delete().eq('verification_request_id', verification_id),
+        supabase.from('verification_risk_scores').delete().eq('verification_request_id', verification_id),
+        supabase.from('verification_contexts').delete().eq('verification_id', verification_id),
+        supabase.from('dedup_fingerprints').delete().eq('verification_request_id', verification_id),
+      ]);
+    }
+
+    logVerificationEvent('verification_session_reminted', verification_id, { resetProgress });
+
+    const frontendBase = process.env.FRONTEND_URL
+      || req.headers.origin
+      || req.headers.referer?.replace(/\/[^/]*$/, '')
+      || `${req.protocol}://${req.get('host')}`;
+
+    res.json({
+      success: true,
+      verification_id,
+      session_token: sessionToken,
+      session_token_expires_at: sessionTokenExpiresAt.toISOString(),
+      verification_url: `${frontendBase}/user-verification?session=${sessionToken}`,
+    });
+
+    if (resetProgress) {
+      broadcastStatusChange(
+        verification_id, 'AWAITING_FRONT', 1, null, null
+      ).catch(() => {});
+    }
   })
 );
 

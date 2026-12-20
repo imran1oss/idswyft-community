@@ -5,6 +5,363 @@ All notable changes to the Idswyft Main API are documented in this file.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 This project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.12.46] - 2026-11-28
+
+### Added
+- **French ID reading: MRZ check-digit merge** (`shared`/`engine`, adopted from
+  the Preuvid community fork, MIT): the engine now verifies MRZ check digits on
+  French documents, trusts an identity field only when the MRZ confirms it, and
+  never reports a field as sure on a front-only read that the MRZ cannot verify.
+  - `mrzReader.ts` + `mrzMerge.ts` (new, `@idswyft/shared`): a tolerant MRZ
+    reader (passport TD3, ID TD1/TD2, old French CNI, driving licence) that
+    restores lost `<` filler, corrects common OCR confusions by check digit, and
+    a merge that folds the reading into the OCR result with per-field confidence.
+  - Wired into `engine/src/routes/extract.ts` (`/front` and `/back`), **gated to
+    French documents** — an `FR`/`FRA` issuing-country hint, an MRZ issuing state
+    of `FRA`, or the printed word `FRANÇAISE`. Non-French documents are
+    byte-identical to prior behaviour; the French-language documents of other
+    countries (Belgium, Switzerland, Luxembourg, Québec, francophone Africa) are
+    excluded by design.
+  - French MRZ formats map to `MRZ_TD1/TD2/TD3` by line count so the back-side
+    read reaches Gate 2 (a deliberate gate change for French documents only).
+  - The new modules live in `@idswyft/shared` and are tested in the backend
+    vitest suite, the only suite CI runs.
+
+### Security
+- **MRZ reader fails closed on ambiguity** (`shared`): an MRZ read with more than
+  one valid line-fitting that disagrees on a protected field no longer reports
+  `checksums_valid: true`; its protected fields are demoted to `unchecked`. The
+  tolerant reader runs only for plausibly-French documents and is bounded by a
+  fixed candidate-line cap.
+
+## [1.12.45] - 2026-11-26
+
+### Added
+- **French ID reading: 2021 CNI front-side fields** (`shared`/`engine`, adopted
+  from the Preuvid community fork, MIT): the engine now reads the 2021 French
+  national ID card's bilingual front-side labels and date format.
+  - `internationalIdFormats.ts`: the FR `national_id` entry gains the 2021
+    card's bilingual labels ("NOM / Surname", "Prénoms / Given names",
+    "DATE DE NAISS.", "DATE D'EXPIR.", "N° du document / Document No") and
+    accepts the 2021 card's 9-character document number alongside the 1995
+    card's 12 digits. `id_number_regex` is not read by any gate or risk score;
+    it only widens candidate matching.
+  - `findSpacedDmyDates()` (new, `@idswyft/shared`): reads space-separated
+    `DD MM YYYY` dates ("08 01 1952") that the standard separator-based regex
+    misses. Gated on the DMY hint and plausibility-checked (day 1–31, month
+    1–12, year 1900–2099). It matches only genuinely space-separated groups,
+    never a `/`, `-`, or `.` date, so documents whose dates use those separators
+    are unaffected (verified by a before/after on German and UK fixtures). A DMY
+    document that itself prints space-separated dates would have them read too.
+  - `normalizeCommaSeparatedNames()` (new, `@idswyft/shared`): collapses the
+    2021 card's comma-separated given names ("JEAN, PIERRE") to spaces; a no-op
+    for names without a comma.
+  - The fork's MRZ merge path (`mrzReader.ts`, `mrzMerge.ts`) and its
+    model-registry change are not adopted here. The MRZ confidence rework is
+    held for a separate, benchmarked change.
+  - The new helpers live in `@idswyft/shared` and are tested in the backend
+    vitest suite, the only suite CI runs.
+
+## [1.12.44] - 2026-11-25
+
+### Security
+- **Self-host CORS allowlist no longer hardcodes cloud origins** (`backend`,
+  community GHSA-f8c2): `config/index.ts` always added `idswyft.app`, `www`, and
+  `staging` to the allowed origins regardless of `CORS_ORIGINS`, so a self-hosted
+  instance trusted three origins its operator does not control. Removed them; the
+  cloud deployment supplies its own domains via `CORS_ORIGINS`.
+- **At-rest encryption enabled for self-host local storage** (`backend`/deploy,
+  community GHSA-f8c2): `docker-compose.yml` never passed `STORAGE_ENCRYPTION` and
+  `install.sh` never enabled it, so community `STORAGE_PROVIDER=local` deployments
+  wrote document images to disk in plaintext despite a real `ENCRYPTION_KEY` being
+  generated. Compose now passes the variable (default off so a bare
+  `docker compose up` still boots) and `install.sh` turns it on with the generated
+  key.
+
+## [1.12.43] - 2026-11-25
+
+### Security
+- **Removed the unauthenticated API-key diagnostic route** (`backend`, community
+  GHSA-2rv5): `GET /api/health/api-key-diagnostic` had no authentication and
+  returned the first 8 characters of `API_KEY_SECRET`, the HMAC-SHA256 of any
+  supplied value under that secret (the exact value stored as `api_keys.key_hash`
+  and for handoff-token hashes), whether a supplied key was valid/active, the
+  owning developer's id and email, and raw database errors — a partial
+  secret-disclosure, keyed-hash oracle, and key-validity/identity oracle to
+  anonymous callers. Nothing in the backend, frontend, or tests used the route;
+  it is deleted.
+
+## [1.12.42] - 2026-11-25
+
+### Security
+- **OCR result cache disabled** (`engine`, community GHSA-f8c2): the engine
+  called `ppu-paddle-ocr`'s `recognize()` without options, leaving its result
+  cache active. The cache keys on a hash of the first 1024 bytes plus byte
+  length (LRU, size 10), so two documents sharing that prefix and length could
+  receive each other's OCR result — a cross-applicant data leak. Pass
+  `{ noCache: true }` so each verification reads its own image. Reported via the
+  Preuvid fork.
+
+## [1.12.41] - 2026-11-25
+
+### Security
+- **Session and handoff tokens are now bound to their verification and expire
+  with it** (`backend`): three coordinated-disclosure reports against the
+  hosted-verification flow.
+  - Handoff tokens (GHSA-6fwm): `authenticateHandoffToken` never bound the token
+    to a verification, so a "continue on phone" token worked on any verification
+    under the same developer (IDOR). The token now carries and enforces its
+    session's verification id. Unbound API-key-minted tokens keep the existing
+    developer-scoped fallback (documented residual).
+  - Address routes (GHSA-hvgx): the two `addressVerification.ts` routes skipped
+    the per-verification binding check every other route enforces. Added it.
+  - Token lifetime (GHSA-rrm9): a hosted-page session token stayed valid for its
+    full TTL after the verification finished. Terminal transitions now expire the
+    session token, and `authenticateHandoffToken` rejects a bound handoff token
+    once its verification is terminal or its token expired — except `/restart`,
+    which an applicant uses to retry after a failure.
+
+## [1.12.40] - 2026-11-25
+
+### Fixed
+- **Webhook delivery payloads are now actually scrubbed of PII** (`backend`,
+  reported in community #75): `webhook_deliveries.payload` is `JSONB NOT NULL`,
+  but both the 30-day cleanup (`runWebhookPayloadCleanup`) and GDPR erasure
+  (`deleteUserData`) set it to `null`, which Postgres rejects. The cleanup
+  caught the error and returned 0; the GDPR path ignored it. Both failed
+  silently, so names, DOB, document numbers, and OCR data in webhook payloads
+  were never removed — they persisted past the 30-day window and survived GDPR
+  erasure. Both paths now clear the payload to `{}`, which satisfies the
+  constraint and removes the PII. The cleanup filters unscrubbed rows with
+  `payload <> '{}'` and logs the count query's error instead of skipping
+  silently.
+
+## [1.12.39] - 2026-10-20
+
+### Fixed
+- **IPv4-mapped IPv6 client IPs now resolve to the right country** (`backend`,
+  issue #60 root cause): on a dual-stack listener Express can surface the client
+  IP as an IPv4-mapped IPv6 address. `geoip-lite` unwraps the dotted form
+  (`::ffff:1.2.3.4`) but not the hex form (`::ffff:0102:0304`), looking the
+  latter up in the IPv6 table and returning the wrong country. `normalizeIp()`
+  unwraps a mapped address to plain IPv4 (via `ipaddr.js`) before the GeoIP
+  lookup and the datacenter and Tor checks.
+
+### Added
+- **`geoip_data_version` in `geo_analysis`** (`backend`, `shared`): records the
+  pinned `geoip-lite` version so a reviewer can tell which GeoIP data snapshot
+  answered a lookup. Absent on verifications created before this field shipped.
+
+## [1.12.38] - 2026-10-20
+
+### Fixed
+- **A single `country_mismatch` geo flag no longer forces manual review**
+  (`backend`, issue #60): the bundled `geoip-lite` snapshot can misattribute a
+  residential IP block to the wrong country. Because any geo flag routed to
+  `manual_review`, one stale entry sent every applicant on that block to a
+  reviewer. New `routingGeoFlags()` excludes `country_mismatch` from the review
+  decision at every routing and reason site, while keeping it in
+  `geo_analysis.flags` and in the risk score for reviewers and the risk model.
+  `tor_exit_node`, `datacenter_ip`, and `high_risk_country` still route on their
+  own.
+
+### Changed
+- **Pinned `geoip-lite` to exact `2.0.2`** (`backend`, was `^2.0.2`): the
+  Dockerfiles run `npm install` with no lockfile, so the caret let each build
+  resolve a different bundled GeoIP data snapshot. An exact version makes the
+  data reproducible across builds.
+
+## [1.12.37] - 2026-10-16
+
+### Security
+- **`sharp` 0.34 -> 0.35.5** (`backend`, `engine`): closes the libvips image-decode
+  CVEs (CVE-2026-33327/33328/35590/35591) and the libheif/librsvg advisories. The
+  upload allowlist (`jpeg`/`png`/`pdf`, magic-byte checked) already blocked the
+  HEIF/SVG parsers, so only the libvips JPEG/PNG path was reachable. Verified the
+  tamper detector (ELA, entropy, FFT, score) returns identical results across the
+  bump (libvips 8.17.3 -> 8.18.7) on JPEG/PNG inputs, so the deterministic-decision
+  invariant holds.
+
+### Fixed
+- **Storage write failures now preserve the underlying cause** (`backend`):
+  `storeDocument`, `storeSelfie`, and `storeInSupabase` logged the real error but
+  rethrew a generic message, so Sentry (issue `NODE-EXPRESS-C`) saw only "Failed
+  to store document". Attach the original error via the `cause` option.
+
+### Added
+- **Dependency vulnerability triage** (`SECURITY/dependency-triage.md`): records
+  the per-manifest breakdown of the Dependabot alerts, per-advisory reachability,
+  and the remaining recommended upgrades.
+
+## [1.12.36] - 2026-10-16
+
+### Fixed
+- **PII in engine OCR logs** (`engine`, follow-up to community #74): the engine
+  worker logged extracted field values and raw OCR line text (names, DOB,
+  document/ID numbers) on the cloud path. Redacted the three `PaddleOCRProvider`
+  log sites to presence/length only. Does not alter past log contents — shorten
+  the engine service's log retention or purge existing logs separately if
+  required.
+
+## [1.12.35] - 2026-10-16
+
+Community contributions from `brigitte-certaindata`, reviewed and ported.
+
+### Added
+- **`document_authenticity` in the status response** (`backend`, community #67):
+  the front-document tamper score was computed on every upload but only logged;
+  now returned by `GET /api/v2/verify/:id/status`.
+
+### Fixed
+- **Liveness/deepfake result lost on a rejected capture** (`backend`, community
+  #69): `submitLiveCapture` set `state.liveness`/`state.deepfake_check` only
+  after Gate 4, so a rejected capture returned `liveness_results: null`. Record
+  them before Gate 4 so a failed capture keeps its score.
+- **Velocity/geo used the integrator's server IP** (`backend`, community #66,
+  closes community #65): `/initialize` stores `client_ip` from `req.ip`, which is
+  the integrator's backend on server-to-server calls. The browser-driven capture
+  requests now overwrite it with the applicant's IP (API-key callers skipped).
+- **Frozen preview on capture failure** (`frontend`, community #63):
+  `IDCameraCapture` stopped the stream before `toBlob` ran; a null blob or
+  thrown error left a frozen preview. Capture is now wrapped end-to-end, errors
+  surface, output is capped at 1600px, and the unmount cleanup revokes the real
+  blob URL.
+- **Abandoned-capture cleanup grace period + retry** (`backend`, community #64,
+  follow-up to #60): wait 15 min past session expiry before purging, and keep a
+  row whose file failed to delete so the next run retries instead of orphaning it.
+- **Restart orphaned image files** (`backend`, community #68): `POST /:id/restart`
+  deleted the failed attempt's rows but not the files they referenced. Delete the
+  files first; if any can't be deleted, return 503 and reset nothing so the
+  applicant can retry.
+
+## [1.12.34] - 2026-10-16
+
+Community security contributions from `moroccogregory-cyber`, reviewed and ported.
+
+### Fixed
+- **Cross-tenant IDOR in local file serving** (`backend`, community #73): with
+  `STORAGE_PROVIDER=local`, `serveLocalFile` authenticated the caller but never
+  checked they owned the requested document/selfie, so any authenticated
+  developer could fetch another tenant's uploaded ID by path. Now resolves the
+  owning `developer_id` via `documents`/`selfies` → `verification_requests` and
+  requires it to match the caller (platform admins exempt; unknown paths denied).
+- **PII in debug logs** (`backend`, community #74): barcode/OCR and
+  cross-validator logging emitted raw OCR text, ID numbers, names, DOB, and
+  addresses. Reduced to presence/length only via a `describeFieldForLog` helper.
+  (Engine-side extraction logging is a separate follow-up.)
+
+### Changed
+- **Bare `/health` status normalized to `'ok'`** (`backend`, community #71),
+  matching the common `{status:'ok'}` contract; `timestamp`/`version`/
+  `environment` unchanged. Docker/Railway health checks test HTTP reachability,
+  not the body string.
+
+## [1.12.33] - 2026-10-05
+
+### Fixed
+- **Back-of-ID barcode decoding broke all driver's-license cross-validation**
+  (`engine` + `backend`): PDF417 decoding threw
+  `ZXing.PlanarYUVLuminanceSource is not a constructor`, so the back barcode never
+  decoded, the OCR fallback returned a wrong id number with empty name/dob, and
+  cross-validation hard-failed (front vs back 0.000) — surfacing as
+  "identification failed", including on the demo page. `@zxing/library@0.23.0`
+  nests its classes under `.default` under an ESM dynamic import; the loader now
+  resolves whichever namespace exposes the classes. Pinned the engine's
+  `@zxing/library` to 0.21.3 (matching the lockfile) so `npm install` stops
+  drifting from 0.21.3 to 0.23.0 on each rebuild.
+
+## [1.12.32] - 2026-09-23
+
+### Changed
+- **Landmarks-only face detection on the head-turn liveness path** (`engine` +
+  `backend` + `shared`, community #51): the head-turn verifier ran the full
+  face-api chain (detect → landmarks → 128-d descriptor → age/gender) for every
+  frame, but only uses confidence, landmarks, and the bounding box. On the WASM
+  backend the full chain degraded after prolonged uptime and returned null for
+  all frames, failing the challenge with `0/N frames have faces` until the engine
+  container was restarted. Added `detectFaceLandmarksFromBuffer`
+  (`detectSingleFace().withFaceLandmarks()` only — two fewer model inferences per
+  frame) and pointed `HeadTurnVerifier` at it; face matching still uses the full
+  `detectFaceFromBuffer`. Also log TF.js tensor memory around the detection loop
+  so the suspected leak is visible without waiting hours for a restart. Reported
+  by `ClausSBG`.
+
+## [1.12.31] - 2026-09-23
+
+### Fixed
+- **Rejected hosted-page applicants could not restart** (`backend` + `frontend`,
+  community #53): a verification that hard-rejected mid-flow left the applicant
+  stuck — the "Try Again" control (`POST /:id/restart`) only rendered on the
+  terminal result screen, but the `already rejected` 409 surfaced during a step
+  upload. The hosted desktop (`EndUserVerification`) and phone
+  (`MobileVerificationPage`) flows now detect a terminal state on mount and on an
+  upload rejection and show the result screen with Try Again (plus a "Return
+  without retrying" exit). On the backend, `/restart` deletes the session context
+  (`verification_contexts`), so a restarted verification lost its `issuing_country`
+  and a non-US document would re-fail on the US extractor. Resolve the
+  front-document country from `verification_requests.issuing_country` as a fallback
+  and restore it in `hydrateSession`, so the "set `issuing_country` at
+  `/initialize`" path survives a restart.
+
+## [1.12.30] - 2026-09-23
+
+Completes community #58 (reported by `ClausSBG`).
+
+### Fixed
+- **Webhook registration still failed with no secret on self-hosted** (`backend`,
+  community #58, part 1 follow-up): v1.12.29 stripped `secret_token` only when a
+  secret was supplied. With no secret, the key survived as `undefined`, and the
+  community PgClient adapter (which builds its INSERT column list from
+  `Object.keys`) still emitted `column "secret_token" does not exist`. Strip
+  `secret_token` unconditionally on write. Also aligned `backend/src/sql/schema.sql`
+  (legacy `db:setup` path) to `secret_key`, removing the drift from migration 01.
+- **`POST /api/webhooks/:id/test` could never fire** (`backend`, community #58,
+  part 2): the route persisted a `webhook_deliveries` row with a synthetic
+  `verification_id`, but `verification_request_id` is NOT NULL with an FK to
+  `verification_requests`, so every insert failed. Added
+  `WebhookService.sendTestWebhook`, which signs and POSTs the test directly
+  (with the SSRF guard) and reports the result without writing to the database.
+
+## [1.12.29] - 2026-09-23
+
+Community contribution from `ClausSBG`, reviewed and ported.
+
+### Fixed
+- **Webhook registration failed on fresh installs** (`backend`, community #58):
+  `WebhookService.createWebhook` and `updateWebhook` wrote to `secret_token`, but
+  the `webhooks` table column is `secret_key` (migration 01). Postgres rejected the
+  insert with `column "secret_token" does not exist`, so `POST /webhooks/register`
+  never stored a webhook. Map `secret_token` onto the `secret_key` column on write
+  (encrypted); the delivery/signing path already reads and decrypts `secret_key`.
+
+## [1.12.28] - 2026-09-23
+
+Community contributions from `brigitte-certaindata`, reviewed and ported.
+
+### Fixed
+- **Migration ordering on fresh installs** (`backend`, community #61): `migrate.ts`
+  sorted filenames with a plain string sort, so 8-digit date-prefixed migrations
+  (`20260629_…`) ran before numeric ones (`58_…`) they depend on. Sort by leading
+  digits numerically. Also excludes the migration-58 shadow developer rows
+  (`service+%@idswyft.app`) from the first-run setup guard, which otherwise made a
+  fresh self-host think setup was already done.
+- **`completed_at` write errors** (`backend`, community #62): `verification_requests`
+  has no `completed_at` column (only `processing_completed_at`); the voice-capture
+  completion and restart-reset paths wrote it and threw `42703`. Corrected both.
+
+### Added
+- **Re-mint a session token on an existing verification** (`backend`, community #59):
+  `POST /:verification_id/internal/session` issues a fresh session token for a
+  non-terminal verification so a long-lived capture link can be reopened without a
+  new `verification_id`. Service-token auth only; terminal-status check is atomic
+  with the write; optional progress wipe gated behind `SESSION_REMINT_RESET_PROGRESS`
+  (default false).
+- **Abandoned-capture image purge** (`backend`, community #60):
+  `DataRetentionService.runAbandonedCaptureCleanup` (hourly) deletes images left by
+  captures whose hosted-page session expired before completing. Scoped to
+  non-terminal, expired-session verifications; completed verifications and the
+  `verification_requests` audit row are untouched.
+
 ## [1.12.27] - 2026-09-11
 
 ### Changed

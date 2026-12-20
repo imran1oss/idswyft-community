@@ -9,11 +9,29 @@
  *
  * Results feed into risk scoring as a weighted signal (0.07).
  * Flagged sessions route to manual_review, never hard-reject.
+ *
+ * Routing uses a narrower set than scoring: country_mismatch alone does not
+ * route to review (see routingGeoFlags). It still contributes to flags and the
+ * score, so reviewers and the risk model keep seeing it.
  */
 
+import { createRequire } from 'node:module';
 import geoip from 'geoip-lite';
+import ipaddr from 'ipaddr.js';
 import { logger } from '@/utils/logger.js';
 import type { GeoAnalysisResult, GeoRiskFlag } from '@idswyft/shared';
+
+// GeoIP data vintage. geoip-lite bundles its country data inside the package
+// and exposes no build date, so the pinned package version is the data
+// snapshot's identifier. Recording it lets a reviewer tell when a lookup came
+// from old data (issue #60). Read once at module load; null if unreadable.
+const GEOIP_DATA_VERSION: string | null = (() => {
+  try {
+    return createRequire(import.meta.url)('geoip-lite/package.json').version ?? null;
+  } catch {
+    return null;
+  }
+})();
 
 // ── Flag scores (highest wins — not cumulative) ─────────────────────
 const FLAG_SCORES: Record<GeoRiskFlag, number> = {
@@ -22,6 +40,25 @@ const FLAG_SCORES: Record<GeoRiskFlag, number> = {
   datacenter_ip: 50,
   high_risk_country: 40,
 };
+
+/**
+ * Flags that route a verification to manual review on their own.
+ *
+ * country_mismatch is deliberately excluded. The bundled geoip-lite data is a
+ * static snapshot that can misattribute a residential IP block to the wrong
+ * country (issue #60: a US apartment-ISP block resolved to BR). Because any geo
+ * flag forces review, one stale entry would send every applicant on that block
+ * to a reviewer. Excluding country_mismatch here stops that, while leaving the
+ * flag in GeoAnalysisResult.flags and in the score for reviewers and the risk
+ * model to read. tor_exit_node, datacenter_ip and high_risk_country are
+ * stronger signals and still route on their own.
+ *
+ * @param flags - all geo flags from analyzeGeoRisk
+ * @returns the subset that warrants manual review
+ */
+export function routingGeoFlags(flags: GeoRiskFlag[]): GeoRiskFlag[] {
+  return flags.filter(flag => flag !== 'country_mismatch');
+}
 
 // ── High-risk countries (sanctioned / elevated fraud jurisdictions) ──
 const HIGH_RISK_COUNTRIES = new Set([
@@ -126,6 +163,29 @@ function isDatacenterIp(ip: string): boolean {
 }
 
 /**
+ * Normalize an IPv4-mapped IPv6 address to its plain IPv4 form.
+ *
+ * Express can surface the client IP as an IPv4-mapped IPv6 address on a
+ * dual-stack listener. geoip-lite unwraps the dotted form (::ffff:1.2.3.4) but
+ * not the hex form (::ffff:0102:0304): it looks the hex form up in the IPv6
+ * table and returns the wrong country (issue #60). The datacenter prefix check
+ * and the Tor set match the literal string, so they miss both mapped forms.
+ * Unwrap once here so every downstream check sees the real IPv4.
+ */
+function normalizeIp(ip: string): string {
+  try {
+    if (!ipaddr.isValid(ip)) return ip;
+    const addr = ipaddr.parse(ip);
+    if (addr instanceof ipaddr.IPv6 && addr.isIPv4MappedAddress()) {
+      return addr.toIPv4Address().toString();
+    }
+  } catch {
+    // Unparseable — leave as-is; the lookup returns null and no flag fires.
+  }
+  return ip;
+}
+
+/**
  * Analyze IP geolocation risk for a verification session.
  *
  * @param clientIp - IP address captured at initialization
@@ -148,11 +208,15 @@ export async function analyzeGeoRisk(
       is_datacenter: false,
       flags: [],
       score: 0,
+      geoip_data_version: GEOIP_DATA_VERSION,
     };
   }
 
+  // Unwrap IPv4-mapped IPv6 before every lookup (issue #60)
+  const ip = normalizeIp(clientIp);
+
   // ── GeoIP lookup ──────────────────────────────────────────────
-  const geo = geoip.lookup(clientIp);
+  const geo = geoip.lookup(ip);
   const ipCountry = geo?.country ?? null;
   const ipRegion = geo?.region ?? null;
   const ipCity = geo?.city ?? null;
@@ -163,13 +227,13 @@ export async function analyzeGeoRisk(
   }
 
   // ── Tor exit node ─────────────────────────────────────────────
-  const isTor = isTorExitNode(clientIp);
+  const isTor = isTorExitNode(ip);
   if (isTor) {
     flags.push('tor_exit_node');
   }
 
   // ── Datacenter/VPN ────────────────────────────────────────────
-  const isDatacenter = isDatacenterIp(clientIp);
+  const isDatacenter = isDatacenterIp(ip);
   if (isDatacenter) {
     flags.push('datacenter_ip');
   }
@@ -193,5 +257,6 @@ export async function analyzeGeoRisk(
     is_datacenter: isDatacenter,
     flags,
     score,
+    geoip_data_version: GEOIP_DATA_VERSION,
   };
 }

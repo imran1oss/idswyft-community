@@ -8,6 +8,7 @@ import {
   getCountryFormat, getGenericEUFormat, INTERNATIONAL_HEADER_NOISE, STATE_DL_FORMATS,
   findLowConfidenceFields, extractFieldsWithLLM, mergeLLMResults,
   classifyDocument, applyUkDlCrossCheck, isLikelyUkDl,
+  findSpacedDmyDates, normalizeCommaSeparatedNames,
 } from '@idswyft/shared';
 import { logger } from '@/utils/logger.js';
 
@@ -210,6 +211,13 @@ function findAllDates(text: string, hint?: 'DMY' | 'MDY' | 'YMD'): string[] {
     const norm = standardizeDateFormat(m[0], hint);
     if (norm) results.push(norm);
   }
+  // Ported from the Preuvid fork (MIT): the 2021 French CNI recto prints dates
+  // space-separated ("08 01 1952"). Read them only under a DMY hint and only
+  // when day, month, and year are plausible. findSpacedDmyDates matches only a
+  // genuinely space-separated group, never a "/", "-", or "." date, so a
+  // document whose dates use those separators gains no new candidate. A DMY
+  // document that itself prints space-separated dates would have them read too.
+  if (hint === 'DMY') results.push(...findSpacedDmyDates(text));
   // Month-name dates: "1 JAN 1981", "JAN 1, 1981"
   const mnRe = /(\d{1,2})\s+(JAN|FEB|MAR|APR|MAY|JUN|JUL|AUG|SEP|OCT|NOV|DEC)\w*\s+(\d{4})/gi;
   while ((m = mnRe.exec(text)) !== null) {
@@ -323,7 +331,11 @@ export class PaddleOCRProvider implements OCRProvider {
   async processDocument(buffer: Buffer, documentType: string, issuingCountry?: string, llmConfig?: LLMProviderConfig): Promise<OCRData> {
     const svc         = await this.ensureInitialized();
     const arrayBuffer = new Uint8Array(buffer).buffer;
-    const result: PaddleOcrResult = await svc.recognize(arrayBuffer);
+    // Disable ppu-paddle-ocr's result cache. It keys on hash(first 1024 bytes)
+    // + byteLength (LRU, size 10), so two documents that share that byte prefix
+    // and length could receive each other's OCR result — a cross-applicant data
+    // leak. Each verification must OCR its own image. (community GHSA-f8c2)
+    const result: PaddleOcrResult = await svc.recognize(arrayBuffer, { noCache: true });
 
     const ocrData: OCRData = {
       raw_text:          result.text,
@@ -430,7 +442,13 @@ export class PaddleOCRProvider implements OCRProvider {
       documentType: resolvedDocType,
       issuingCountry: country,
       fields: Object.keys(ocrData).filter(k => k !== 'raw_text' && k !== 'confidence_scores'),
-      ocrData,
+      // Presence/length only — never the extracted PII values (community #74,
+      // engine-side follow-up).
+      populated: Object.fromEntries(
+        Object.entries(ocrData)
+          .filter(([k]) => k !== 'raw_text' && k !== 'confidence_scores')
+          .map(([k, v]) => [k, typeof v === 'string' ? `len=${v.length}` : (v == null ? 'null' : 'set')]),
+      ),
     });
 
     return ocrData;
@@ -561,10 +579,12 @@ export class PaddleOCRProvider implements OCRProvider {
 
     const flatLines = this.flattenLines(lines);
 
+    // Geometry/confidence/length only — the line text is raw document PII
+    // (community #74, engine-side follow-up).
     logger.info('PaddleOCR DL extraction — raw lines', {
       lineCount: flatLines.length,
       lines: flatLines.map((l, i) =>
-        `[${i}] y=${Math.round(l.y)} x=${Math.round(l.x)} (${l.confidence.toFixed(2)}) "${l.text}"`
+        `[${i}] y=${Math.round(l.y)} x=${Math.round(l.x)} (${l.confidence.toFixed(2)}) len=${l.text.length}`
       ),
     });
 
@@ -1672,7 +1692,10 @@ export class PaddleOCRProvider implements OCRProvider {
         this.findField(flatLines, givenPatterns, (value, conf) => {
           const cleaned = this.stripTrailingLabelNoise(value);
           if (cleaned && !isHeaderNoise(cleaned) && !SPECIMEN_LABELS.test(cleaned) && !this.isLabelOrNoise(cleaned)) {
-            givenName = cleaned;
+            // Ported from the Preuvid fork (MIT): the 2021 CNI separates given
+            // names with commas ("JEAN, PIERRE"). normalizeCommaSeparatedNames
+            // collapses commas to spaces and is a no-op for names without one.
+            givenName = normalizeCommaSeparatedNames(cleaned);
             nameConf = Math.max(nameConf, conf);
             return; // accepted
           }
@@ -1884,7 +1907,13 @@ export class PaddleOCRProvider implements OCRProvider {
       }
     }
 
-    logger.info('EU DL numbered fields extracted', { fields: Object.fromEntries(fields) });
+    // Presence/length only — the values are extracted PII (community #74,
+    // engine-side follow-up).
+    logger.info('EU DL numbered fields extracted', {
+      fields: Object.fromEntries(
+        [...fields].map(([k, v]) => [k, typeof v === 'string' ? `len=${v.length}` : 'set']),
+      ),
+    });
 
     // Helper: strip trailing date patterns and numbers from name values
     const stripTrailingNoise = (s: string) =>
@@ -2051,7 +2080,11 @@ export class PaddleOCRProvider implements OCRProvider {
     if (monthName) return monthName;
     // Numeric dates (e.g., "01/01/1981")
     const m = text.match(/(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{2,4})/);
-    return m ? standardizeDateFormat(m[0], hint) : null;
+    if (m) return standardizeDateFormat(m[0], hint);
+    // Ported from the Preuvid fork (MIT): fall back to a space-separated date
+    // ("08 01 1952", 2021 CNI) only under a DMY hint. This runs only when no
+    // separator-delimited date matched, so it cannot override a date already read.
+    return hint === 'DMY' ? (findSpacedDmyDates(text)[0] ?? null) : null;
   }
 
   /**
