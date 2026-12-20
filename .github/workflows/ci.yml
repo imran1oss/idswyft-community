@@ -2,6 +2,8 @@
 # CI — Type checking, tests, and build verification
 # ─────────────────────────────────────────────────
 # Triggers on pull requests AND direct pushes to main/dev.
+# Trusted branch pushes use the self-hosted VPS runner. Pull requests
+# stay on GitHub-hosted runners so PR code cannot execute on the VPS.
 # Per CLAUDE.md the project's dominant workflow is direct-push-
 # to-dev — without the push trigger those changes bypass the
 # test gate entirely. Configure as required status check in
@@ -27,7 +29,7 @@ permissions:
 jobs:
   typecheck-shared:
     name: Typecheck shared
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -43,7 +45,7 @@ jobs:
   typecheck-backend:
     name: Typecheck backend
     needs: typecheck-shared
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -64,7 +66,7 @@ jobs:
 
   typecheck-frontend:
     name: Typecheck frontend
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -80,7 +82,7 @@ jobs:
   typecheck-engine:
     name: Typecheck engine
     needs: typecheck-shared
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
@@ -104,7 +106,7 @@ jobs:
   # this gate fails fast on regressions without immediate friction.
   audit:
     name: npm audit
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event_name == 'push' && 'self-hosted' || 'ubuntu-latest' }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
